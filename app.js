@@ -6,7 +6,7 @@ const storageKey = 'oil-pulse-paper-v1';
 const state = {
   samples: [], marketData: null, market: null, series: null, lastMarketAt: 0, lastPythAt: 0,
   currentPrice: null, benchmark: null, benchmarkKey: '', benchmarkSource: '', pythConfigured: null,
-  signal: null, stableSignal: null, signalSince: 0, flipSince: 0, lastEntryAt: 0,
+  signal: null, stableSignal: null, signalSince: 0, flipSince: 0, lastEntryAt: 0, paperCooldownUntil: 0,
   auto: true, timeframe: 1, trades: [], positions: [], balance: 100, realized: 0,
   equity: [100], marketError: '', pythError: '', reversal: null, tick: 0,
 };
@@ -184,6 +184,12 @@ function enterPosition(side, reason) {
   state.positions.push(pos); state.lastEntryAt=Date.now(); addTrade({side,action:'BUY',price:pos.entry,size:total,reason,fee:pos.entryFee,contracts});
   saveLedger(); toast(`Paper ${side} opened · ${money(total)} simulated`);
 }
+function estimatedPositionPnl(pos) {
+  const exit=contractQuote(pos.side,'sell');
+  if(!Number.isFinite(exit))return null;
+  const net=Math.max(0,pos.contracts*Math.max(0,exit-estimatedSlippage(exit))-roundedFee(exit,pos.contracts));
+  return {exit,pnl:net-pos.cost};
+}
 function closePosition(pos,reason,settleSide=null,marketOverride=null) {
   let exit;
   if(settleSide){exit=pos.side===settleSide?1:0;}
@@ -195,6 +201,7 @@ function closePosition(pos,reason,settleSide=null,marketOverride=null) {
   const pnl=proceeds-pos.cost; state.balance+=proceeds; state.realized+=pnl;
   addTrade({side:pos.side,action:'SELL',price:Math.max(0,exit-slippage),size:proceeds,pnl,reason,fee,contracts:pos.contracts,market:marketOverride||pos.marketTicker});
   state.positions=state.positions.filter(x=>x.id!==pos.id);
+  if(reason==='Manual cash out at profit'||reason==='Automatic take-profit')state.paperCooldownUntil=Date.now()+30_000;
   state.equity.push(state.balance+state.positions.reduce((s,p)=>s+p.cost,0)); saveLedger();
 }
 async function settlePriorWindow(market) {
@@ -205,7 +212,14 @@ async function settlePriorWindow(market) {
   [...state.positions].filter(p=>p.marketTicker===market.ticker).forEach(p=>closePosition(p,`Round settled ${outcome}`,outcome,market.ticker));
 }
 function runPaper(ind) {
-  if(!state.auto||!ind.valid||!state.stableSignal)return;
+  if(!state.auto)return;
+  for(const pos of [...state.positions]) {
+    if(pos.marketTicker!==marketLabel())continue;
+    const mark=estimatedPositionPnl(pos);
+    const target=Math.max(1, pos.cost*0.05);
+    if(mark&&mark.pnl>=target){closePosition(pos,'Automatic take-profit');toast(`Paper profit locked · ${money(mark.pnl)} net after estimated costs`);return;}
+  }
+  if(!ind.valid||!state.stableSignal||Date.now()<state.paperCooldownUntil)return;
   if(state.positions.length&&state.positions[0].marketTicker!==marketLabel())return;
   const current=state.positions[0];
   if(current&&state.stableSignal!==current.side){closePosition(current,`Confirmed reversal to ${state.stableSignal}`);}
@@ -269,9 +283,10 @@ function drawPnlChart() {
 }
 function updateLedgerUI() {
   let u=0,exposure=0; const rows=[];
-  state.positions.forEach(pos=>{const mark=contractQuote(pos.side,'sell');const val=Number.isFinite(mark)?pos.contracts*Math.max(0,mark-estimatedSlippage(mark)-feePerContract(mark)):0;const pnl=val-pos.cost;u+=pnl;exposure+=pos.cost;rows.push(`<tr><td><span class="side-chip ${pos.side==='UP'?'side-up':'side-down'}">${pos.side}</span> · ${escapeHtml(pos.marketTicker)}</td><td>${Math.round(pos.entry*100)}¢</td><td>${Number.isFinite(mark)?Math.round(mark*100)+'¢':'—'}</td><td>${money(pos.cost)}</td><td class="${pnl>=0?'positive':'negative'}">${money(pnl)}</td><td>${etTime(pos.opened)}</td></tr>`);});
-  $('positions-body').innerHTML=rows.join('')||'<tr><td colspan="6" class="empty-row">No open simulated positions</td></tr>';$('position-count').textContent=String(state.positions.length);$('balance').textContent=money(state.balance);$('realized').textContent=money(state.realized);setClass($('realized'),state.realized);$('unrealized').textContent=money(u);setClass($('unrealized'),u);$('exposure').textContent=money(exposure);
+  state.positions.forEach(pos=>{const mark=contractQuote(pos.side,'sell');const estimate=estimatedPositionPnl(pos);const pnl=estimate?.pnl??-pos.cost;const val=pos.cost+pnl;u+=pnl;exposure+=pos.cost;const cashout=pnl>0?`<button class="cashout-button" data-cashout="${escapeHtml(pos.id)}">Cash out +${money(pnl)}</button>`:'<button class="cashout-button" disabled>Cash out when green</button>';rows.push(`<tr><td><span class="side-chip ${pos.side==='UP'?'side-up':'side-down'}">${pos.side}</span> · ${escapeHtml(pos.marketTicker)}</td><td>${Math.round(pos.entry*100)}¢</td><td>${Number.isFinite(mark)?Math.round(mark*100)+'¢':'—'}</td><td>${money(pos.cost)}</td><td class="${pnl>=0?'positive':'negative'}">${money(pnl)}</td><td>${etTime(pos.opened)}</td><td>${cashout}</td></tr>`);});
+  $('positions-body').innerHTML=rows.join('')||'<tr><td colspan="7" class="empty-row">No open simulated positions</td></tr>';$('position-count').textContent=String(state.positions.length);$('balance').textContent=money(state.balance);$('realized').textContent=money(state.realized);setClass($('realized'),state.realized);$('unrealized').textContent=money(u);setClass($('unrealized'),u);$('exposure').textContent=money(exposure);
   $('stat-pnl').textContent=money(state.realized);setClass($('stat-pnl'),state.realized);const wins=state.trades.filter(t=>t.action==='SELL'&&t.pnl>0).length,losses=state.trades.filter(t=>t.action==='SELL'&&t.pnl<0).length,closed=wins+losses;$('win-rate').textContent=closed?`${(wins/closed*100).toFixed(1)}%`:'—';$('win-loss').textContent=`${wins} / ${losses}`;$('trade-count').textContent=String(state.trades.filter(t=>t.action==='BUY').length);$('equity-value').textContent=money(state.balance+exposure+u);$('history-count').textContent=String(state.trades.length);
+  $('positions-body').querySelectorAll('[data-cashout]').forEach(button=>button.addEventListener('click',()=>{const pos=state.positions.find(p=>p.id===button.dataset.cashout);if(!pos)return;const estimate=estimatedPositionPnl(pos);if(!estimate||estimate.pnl<=0){toast('Cash out is available when the estimated net return is positive');return;}closePosition(pos,'Manual cash out at profit');updateLedgerUI();toast(`Paper profit locked · ${money(estimate.pnl)} net after estimated costs`);}));
   $('history-body').innerHTML=state.trades.map(t=>`<tr><td>${etTime(t.time)}</td><td>${escapeHtml(t.market)}</td><td><span class="side-chip ${t.side==='UP'?'side-up':'side-down'}">${t.side}</span></td><td>${t.action}</td><td>${Math.round(t.price*100)}¢</td><td>${money(t.size)}</td><td class="${t.pnl>0?'positive':t.pnl<0?'negative':''}">${t.action==='SELL'?money(t.pnl):'—'}</td><td>${escapeHtml(t.reason)}</td></tr>`).join('')||'<tr><td colspan="8" class="empty-row">No simulated trades yet</td></tr>';
   drawPnlChart();
 }
