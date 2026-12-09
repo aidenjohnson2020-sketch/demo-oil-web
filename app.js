@@ -88,6 +88,26 @@ function momentum(seconds) {
   if(!a||!b||b.t-a.t<seconds*700) return null;
   return (b.p-a.p)/a.p*100;
 }
+function sampledPrices(intervalSeconds,count) {
+  const end=state.samples.at(-1)?.t; if(!end)return [];
+  const out=[];
+  for(let i=count-1;i>=0;i--){const cutoff=end-i*intervalSeconds*1000;let found=null;for(let j=state.samples.length-1;j>=0;j--){if(state.samples[j].t<=cutoff){found=state.samples[j];break;}}if(found)out.push(found.p);}
+  return out;
+}
+function ema(values,period) {
+  if(!values.length)return [];
+  const k=2/(period+1),out=[values[0]];
+  for(let i=1;i<values.length;i++)out.push(values[i]*k+out[i-1]*(1-k));
+  return out;
+}
+function relativeStrength(values) {
+  if(values.length<15)return null;
+  const diffs=values.slice(-15).slice(1).map((v,i)=>v-values.slice(-15)[i]);
+  const gains=diffs.reduce((s,v)=>s+Math.max(0,v),0)/diffs.length;
+  const losses=diffs.reduce((s,v)=>s+Math.max(0,-v),0)/diffs.length;
+  if(losses===0)return gains===0?50:100;
+  return 100-100/(1+gains/losses);
+}
 function fmtMom(x) { return x===null?'—':`${x>=0?'+':''}${x.toFixed(3)}%`; }
 function setClass(el, n) { el.classList.remove('positive','negative','pnl-flat'); el.classList.add(n>0?'positive':n<0?'negative':'pnl-flat'); }
 function marketYes() {
@@ -111,16 +131,24 @@ function estimatedSlippage(price) { const q=marketYes(); const spread=q?Math.max
 function getIndicators() {
   const mom={5:momentum(5),15:momentum(15),30:momentum(30),60:momentum(60),180:momentum(180),300:momentum(300)};
   const prices=state.samples.filter(s=>s.t>Date.now()-180_000).map(s=>s.p);
+  const fiveMinute=state.samples.filter(s=>s.t>Date.now()-300_000).map(s=>s.p);
   const hi=prices.length?Math.max(...prices):null,lo=prices.length?Math.min(...prices):null;
+  const resistance=fiveMinute.length?Math.max(...fiveMinute):null,support=fiveMinute.length?Math.min(...fiveMinute):null;
   const current=state.currentPrice; const range=hi&&lo?((hi-lo)/current*100):null;
   const accel=mom[5]!==null&&mom[30]!==null?mom[5]-mom[30]/6:null;
+  const rsiValues=sampledPrices(15,15),rsi=relativeStrength(rsiValues);
+  const macdPrices=sampledPrices(5,61); let macdHist=null;
+  if(macdPrices.length>=35){const fast=ema(macdPrices,12),slow=ema(macdPrices,26),line=fast.map((v,i)=>v-slow[i]),signal=ema(line.slice(-26),9);macdHist=(line.at(-1)-signal.at(-1))/current*100;}
   let up=50, evidence=[];
   const add=(label,value,weight)=>{ if(value===null)return; up+=Math.max(-weight,Math.min(weight,value*weight*8)); evidence.push(`${label}: ${value>=0?'upward':'downward'} ${Math.abs(value).toFixed(3)}% price move.`); };
   add('5s momentum',mom[5],8); add('15s momentum',mom[15],10); add('30s momentum',mom[30],10); add('1m momentum',mom[60],8); add('3m momentum',mom[180],5); add('5m momentum',mom[300],4);
   if(accel!==null){up+=Math.max(-7,Math.min(7,accel*200));evidence.push(`Acceleration ${accel>=0?'increasing':'fading'} across short vs 30s momentum.`);}
+  if(rsi!==null){if(rsi<32)up+=4;else if(rsi>68)up-=4;evidence.push(`RSI(14) ${rsi.toFixed(1)}${rsi<32?' · oversold bias':rsi>68?' · overbought bias':''}.`);}
+  if(macdHist!==null){up+=Math.max(-4,Math.min(4,macdHist*350));evidence.push(`MACD histogram ${macdHist>=0?'positive':'negative'} at ${macdHist>=0?'+':''}${macdHist.toFixed(4)}%.`);}
   let gap=null, remaining=null;
   if(state.benchmark!==null && state.market){gap=current-state.benchmark; remaining=Math.max(0,(Date.parse(state.market.close_time)-Date.now())/1000); const normalized=gap/Math.max(.025,(range||.05)*current/100); up+=Math.max(-10,Math.min(10,normalized*2.6)); evidence.push(`Round gap ${gap>=0?'+':''}${gap.toFixed(3)} USD versus the open benchmark.`);}
   if(prices.length>8){const fromLow=(current-lo)/Math.max(.001,hi-lo);up+=(fromLow-.5)*8;evidence.push(`Position in recent 3m range: ${(fromLow*100).toFixed(0)}% from low.`);}
+  if(support!==null&&resistance!==null&&current>0){const supportGap=(current-support)/current*100,resistanceGap=(resistance-current)/current*100;if(supportGap<.08)up+=2;if(resistanceGap<.08)up-=2;evidence.push(`5m support ${support.toFixed(3)} · resistance ${resistance.toFixed(3)} USD.`);}
   const quote=marketYes();
   if(quote){const fair=quote.ask;const mkt=(fair-.5)*2; up+=(mkt*6); evidence.push(`Kalshi YES ask ${Math.round(fair*100)}¢; book is used as a modest price input.`);}
   if(remaining!==null){const proximity=Math.abs(gap||0); if(proximity<.02){up+=0;evidence.push('Price is near the round benchmark; direction is treated as uncertain.');} else if(remaining<45){up+=Math.sign(gap)*Math.min(5,proximity*20);evidence.push(`${Math.ceil(remaining)}s remain; benchmark side receives a small time-weighted adjustment.`);}}
@@ -128,7 +156,7 @@ function getIndicators() {
   const enough=state.samples.length>8&&mom[5]!==null&&mom[15]!==null;
   const valid=state.market&&state.benchmark!==null&&Date.now()-state.lastPythAt<STALE_MS&&Date.now()-state.lastMarketAt<20_000&&enough;
   const direction=up>=50?'UP':'DOWN'; const strength=direction==='UP'?up:100-up;
-  return {mom,accel,hi,lo,range,gap,remaining,up,down:100-up,confidence,direction,strength,evidence,valid,quote};
+  return {mom,accel,hi,lo,range,gap,remaining,rsi,macdHist,support,resistance,up,down:100-up,confidence,direction,strength,evidence,valid,quote};
 }
 function updateSignal(ind) {
   const next=ind.valid&&ind.strength>=58?ind.direction:null; const now=Date.now();
@@ -211,6 +239,9 @@ function updateUI() {
   $('engine-state').textContent=!ind.valid?'WARMING UP':state.stableSignal?`${state.stableSignal} ACTIVE`:'EVALUATING';$('engine-state').style.color=state.stableSignal==='UP'?'var(--green)':state.stableSignal==='DOWN'?'var(--red)':'';
   const call=$('signal-call'); if(!ind.valid){call.innerHTML='<span class="call-icon">…</span><div><b>Collecting enough data</b><small>Fresh Pyth samples, a live Kalshi quote and the market-open benchmark are required.</small></div>';} else if(state.stableSignal){call.innerHTML=`<span class="call-icon" style="color:${state.stableSignal==='UP'?'var(--green)':'var(--red)'}">${state.stableSignal==='UP'?'↑':'↓'}</span><div><b>${state.stableSignal} signal · ${ind.strength}% directional score</b><small>Two-sided heuristic with reversal confirmation and a cooldown. Paper simulation only.</small></div>`;}else{call.innerHTML='<span class="call-icon">↔</span><div><b>No strong directional edge</b><small>Both sides remain under the confidence threshold; the engine will keep reassessing.</small></div>';}
   const pairs=[[5,'m-5s'],[15,'m-15s'],[30,'m-30s'],[60,'m-1m'],[180,'m-3m'],[300,'m-5m']];pairs.forEach(([n,id])=>{$(id).textContent=fmtMom(ind.mom[n]);$(id).className=ind.mom[n]>0?'positive':ind.mom[n]<0?'negative':'';});
+  $('rsi14').textContent=ind.rsi===null?'—':ind.rsi.toFixed(1);$('rsi14').className=ind.rsi!==null&&ind.rsi<32?'positive':ind.rsi!==null&&ind.rsi>68?'negative':'';
+  $('macd').textContent=ind.macdHist===null?'—':`${ind.macdHist>=0?'+':''}${ind.macdHist.toFixed(4)}%`;$('macd').className=ind.macdHist>0?'positive':ind.macdHist<0?'negative':'';
+  $('support').textContent=ind.support===null?'—':priceText(ind.support);$('resistance').textContent=ind.resistance===null?'—':priceText(ind.resistance);
   $('pressure').textContent=ind.mom[5]===null?'Price-based estimate unavailable':ind.mom[5]>0?'Upward price estimate':ind.mom[5]<0?'Downward price estimate':'Balanced price estimate';
   $('volatility').textContent=ind.range===null?'—':`${ind.range.toFixed(3)}% · 3m range`;
   $('evidence-list').innerHTML=ind.valid?ind.evidence.slice(0,5).map(x=>`<li>${x}</li>`).join(''):'<li>Waiting for a valid open benchmark and enough fresh price samples.</li><li>Order-flow is unavailable; pressure is estimated from price changes only.</li>';
