@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: oil-pulse
+    runtime: node
+    plan: free
+    region: ohio
+    buildCommand: ""
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
