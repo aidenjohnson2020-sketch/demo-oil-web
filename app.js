@@ -66,9 +66,9 @@ async function fetchRoundBar(market, which='open') {
 async function fetchMarket() {
   try {
     const r=await fetch('/api/market',{cache:'no-store'}); if(!r.ok) throw new Error(`Kalshi HTTP ${r.status}`);
-    state.marketData=await r.json(); state.series=state.marketData.series; state.marketError=''; state.lastMarketAt=Date.now();
+    state.marketData=await r.json(); state.series=state.marketData.series; state.marketError='';
     const previous=state.market, prev=previous?.ticker; const incoming=state.marketData.market;
-    if(incoming){const q=marketYes(incoming);if(q){state.quoteSamples.push({t:state.lastMarketAt,p:(q.ask+q.bid)/2,bid:q.bid,ask:q.ask,ticker:incoming.ticker});state.quoteSamples=state.quoteSamples.filter(x=>x.t>Date.now()-10*60_000).slice(-120);}}
+    if(incoming){state.lastMarketAt=Date.now();const q=marketYes(incoming);if(q){state.quoteSamples.push({t:state.lastMarketAt,p:(q.ask+q.bid)/2,bid:q.bid,ask:q.ask,ticker:incoming.ticker});state.quoteSamples=state.quoteSamples.filter(x=>x.t>Date.now()-10*60_000).slice(-120);}}
     if (incoming && prev!==incoming.ticker) {
       if(previous) await settlePriorWindow(previous);
       state.market=incoming;
@@ -78,7 +78,12 @@ async function fetchMarket() {
       $('target-note').textContent='Waiting for open capture'; $('benchmark-status').textContent='Open capture required';
       const bar=await fetchRoundBar(state.market,'open');
       if(bar){state.benchmark=bar.price;state.benchmarkKey=state.market.ticker;state.benchmarkSource='Pyth 1-minute candle close';$('target-note').textContent='Exact 1-minute close';$('benchmark-status').textContent='Pyth candle close';}
-    } else state.market=incoming;
+    } else if(incoming) state.market=incoming;
+    else {
+      state.marketError='Kalshi API returned no open market';
+      if(previous&&Date.parse(previous.close_time)<=Date.now()) { await settlePriorWindow(previous); state.market=null; }
+      else if(!previous) state.market=null;
+    }
   } catch(e) { state.marketError=e.message || 'Kalshi unavailable'; }
 }
 function sampleAtOrBefore(seconds) {
