@@ -9,6 +9,8 @@ const KALSHI = 'https://api.elections.kalshi.com/trade-api/v2';
 const PYTH = 'https://hermes.pyth.network';
 const FEED = '67784f72e95ac01337edb7d7bd5bbd1c03669101b7068a620df228ed4e52ef14';
 const types = { '.html':'text/html; charset=utf-8', '.css':'text/css; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.json':'application/json; charset=utf-8', '.svg':'image/svg+xml' };
+let marketCache = { data:null, fetchedAt:0, promise:null };
+let seriesCache = { data:null, fetchedAt:0, promise:null };
 
 async function upstream(url, auth=false) {
   const h = { accept: 'application/json' };
@@ -17,6 +19,25 @@ async function upstream(url, auth=false) {
   if (!res.ok) throw new Error(`Upstream returned ${res.status}`);
   return res.json();
 }
+async function getMarketSnapshot() {
+  const now=Date.now();
+  if(marketCache.data&&now-marketCache.fetchedAt<2200)return marketCache.data;
+  if(marketCache.promise)return marketCache.promise;
+  marketCache.promise=(async()=>{
+    try {
+      const seriesTask=Date.now()-seriesCache.fetchedAt<15*60_000&&seriesCache.data
+        ?Promise.resolve(seriesCache.data)
+        :seriesCache.promise||upstream(`${KALSHI}/series/KXWTI15M`).then(x=>{seriesCache={data:x,fetchedAt:Date.now(),promise:null};return x;}).catch(e=>{seriesCache.promise=null;throw e;});
+      if(!seriesCache.promise&&Date.now()-seriesCache.fetchedAt>=15*60_000)seriesCache.promise=seriesTask;
+      const [series,markets]=await Promise.all([seriesTask,upstream(`${KALSHI}/markets?series_ticker=KXWTI15M&status=open&limit=20`)]);
+      const open=(markets.markets||[]).filter(m=>m.status==='active'||m.status==='open').sort((a,b)=>Date.parse(a.open_time)-Date.parse(b.open_time));
+      const timestamp=Date.now(),market=open.find(m=>Date.parse(m.open_time)<=timestamp&&Date.parse(m.close_time)>timestamp)||open[0]||null;
+      marketCache={data:{fetchedAt:new Date(timestamp).toISOString(),fetchedAtMs:timestamp,series:series.series||null,market,markets:open.slice(0,8),source:'Kalshi public market API'},fetchedAt:timestamp,promise:null};
+      return marketCache.data;
+    } catch(e) { marketCache.promise=null;throw e; }
+  })();
+  return marketCache.promise;
+}
 const server = http.createServer(async (req, res) => {
   const headers = { 'Access-Control-Allow-Origin':'*', 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff' };
   try {
@@ -24,14 +45,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/healthz') { res.writeHead(200, { ...headers, 'Content-Type':'application/json' }); res.end(JSON.stringify({ ok:true, service:'oil-pulse', mode:'paper-only' })); return; }
     if (url.pathname === '/api/status') { res.writeHead(200, { ...headers, 'Content-Type':'application/json' }); res.end(JSON.stringify({ pythConfigured:Boolean(process.env.PYTH_API_KEY), paperOnly:true })); return; }
     if (url.pathname === '/api/market') {
-      const [series, markets] = await Promise.all([
-        upstream(`${KALSHI}/series/KXWTI15M`),
-        upstream(`${KALSHI}/markets?series_ticker=KXWTI15M&status=open&limit=20`)
-      ]);
-      const open = (markets.markets || []).filter(m => m.status === 'active' || m.status === 'open').sort((a,b)=>Date.parse(a.open_time)-Date.parse(b.open_time));
-      const now = Date.now();
-      const market = open.find(m => Date.parse(m.open_time) <= now && Date.parse(m.close_time) > now) || open[0] || null;
-      const body = { fetchedAt:new Date().toISOString(), series:series.series || null, market, markets:open.slice(0,8), source:'Kalshi public market API' };
+      const body=await getMarketSnapshot();
       res.writeHead(200, { ...headers, 'Content-Type':'application/json' }); res.end(JSON.stringify(body)); return;
     }
     if (url.pathname === '/api/pyth') {

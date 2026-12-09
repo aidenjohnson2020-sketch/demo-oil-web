@@ -5,7 +5,7 @@ const MAX_SAMPLES = 2200;
 const storageKey = 'oil-pulse-paper-v1';
 const state = {
   samples: [], marketData: null, market: null, series: null, lastMarketAt: 0, lastPythAt: 0,
-  quoteSamples: [], signalMode: '',
+  quoteSamples: [], signalMode: '', marketInFlight: false,
   currentPrice: null, benchmark: null, benchmarkKey: '', benchmarkSource: '', pythConfigured: null,
   signal: null, stableSignal: null, signalSince: 0, flipSince: 0, lastEntryAt: 0, paperCooldownUntil: 0,
   auto: true, timeframe: 1, trades: [], positions: [], balance: 100, realized: 0,
@@ -64,6 +64,8 @@ async function fetchRoundBar(market, which='open') {
   } catch(e) { state.pythError=e.message||'Pyth history unavailable'; return null; }
 }
 async function fetchMarket() {
+  if(state.marketInFlight)return;
+  state.marketInFlight=true;
   try {
     const r=await fetch('/api/market',{cache:'no-store'}); if(!r.ok) throw new Error(`Kalshi HTTP ${r.status}`);
     state.marketData=await r.json(); state.series=state.marketData.series; state.marketError='';
@@ -85,6 +87,7 @@ async function fetchMarket() {
       else if(!previous) state.market=null;
     }
   } catch(e) { state.marketError=e.message || 'Kalshi unavailable'; }
+  finally { state.marketInFlight=false; }
 }
 function sampleAtOrBefore(seconds) {
   const now=state.samples.at(-1)?.t; if(!now) return null;
@@ -122,9 +125,8 @@ function setClass(el, n) { el.classList.remove('positive','negative','pnl-flat')
 function marketYes(m=state.market) {
   if(!m) return null;
   const ask=Number(m.yes_ask_dollars), bid=Number(m.yes_bid_dollars);
-  const a=Number.isFinite(ask)&&ask>0?ask:(Number.isFinite(bid)&&bid>0?bid:null);
-  const b=Number.isFinite(bid)&&bid>0?bid:(a!==null?Math.max(.01,a-.02):null);
-  return a===null?null:{ask:a,bid:b,yesBid:bid,noAsk:Number(m.no_ask_dollars)||Math.max(.01,1-bid),yesSize:Number(m.yes_ask_size_fp)||null,noSize:Number(m.no_ask_size_fp)||null};
+  if(!Number.isFinite(ask)||!Number.isFinite(bid)||ask<=0||bid<=0||ask>=1||bid>=1||ask<bid)return null;
+  return {ask,bid,yesBid:bid,noAsk:Number(m.no_ask_dollars)||Math.max(.01,1-bid),yesSize:Number(m.yes_ask_size_fp)||null,noSize:Number(m.no_ask_size_fp)||null};
 }
 function contractQuote(side, action='buy', market=state.market) {
   const q=marketYes(market); if(!q) return null;
@@ -140,7 +142,7 @@ function estimatedSlippage(price, market=state.market) { const q=marketYes(marke
 function quoteMomentum(seconds) {
   const now=Date.now(), ticker=state.market?.ticker;
   const recent=state.quoteSamples.filter(x=>x.ticker===ticker&&x.t>now-60_000);
-  const latest=recent.at(-1); if(!latest||now-latest.t>15_000||latest.ask-latest.bid>.25)return null;
+  const latest=recent.at(-1); if(!latest||now-latest.t>8_000||latest.ask-latest.bid>.08)return null;
   const first=recent.find(x=>x.t<=latest.t-seconds*1000);
   if(!first||latest.t-first.t<seconds*700)return null;
   return {move:latest.p-first.p,mid:latest.p,spread:latest.ask-latest.bid,age:now-latest.t,samples:recent};
@@ -172,21 +174,23 @@ function getIndicators() {
   up=Math.round(Math.min(88,Math.max(12,up))); let confidence=Math.abs(up-50)*2;
   const enough=state.samples.length>8&&mom[5]!==null&&mom[15]!==null;
   const pythValid=state.market&&state.benchmark!==null&&Date.now()-state.lastPythAt<STALE_MS&&Date.now()-state.lastMarketAt<20_000&&enough;
-  const q15=quoteMomentum(15), q30=quoteMomentum(30);
-  const quoteValid=Boolean(state.market&&quote&&Date.now()-state.lastMarketAt<15_000&&q15&&q30&&q15.samples.length>=4&&q15.spread<=.15);
+  const q5=quoteMomentum(5), q12=quoteMomentum(12), q30=quoteMomentum(30);
+  const sameDirection=Boolean(q5&&q12&&Math.sign(q5.move)===Math.sign(q12.move)&&Math.abs(q12.move)>=.012);
+  const quoteValid=Boolean(state.market&&quote&&Date.now()-state.lastMarketAt<8_000&&q5&&q12&&sameDirection&&q12.samples.length>=5&&q12.spread<=.08);
   let quoteUp=50,quoteEvidence=[];
   if(quoteValid){
-    quoteUp+=Math.max(-25,Math.min(25,q15.move*500));
-    quoteUp+=Math.max(-12,Math.min(12,(q15.move-q30.move/2)*300));
-    quoteUp+=Math.max(-8,Math.min(8,(q15.mid-.5)*20));
+    const aligned=q30&&Math.sign(q30.move)===Math.sign(q12.move);
+    quoteUp+=Math.max(-22,Math.min(22,q12.move*550));
+    quoteUp+=Math.max(-10,Math.min(10,q5.move*300));
+    quoteUp+=aligned?5:0;
     quoteUp=Math.round(Math.max(15,Math.min(85,quoteUp)));
-    quoteEvidence=[`Kalshi YES midpoint moved ${(q15.move*100)>=0?'+':''}${(q15.move*100).toFixed(1)}¢ over 15s.`,`Short-term quote acceleration ${((q15.move-q30.move/2)*100)>=0?'positive':'negative'}; no oil-price feed is used.`,`Kalshi YES midpoint ${Math.round(q15.mid*100)}¢ with ${(q15.spread*100).toFixed(1)}¢ spread.`,`Quote-only estimate · not the Pyth settlement benchmark.`];
+    quoteEvidence=[`Kalshi YES midpoint moved ${(q12.move*100)>=0?'+':''}${(q12.move*100).toFixed(1)}¢ over 12s; 5s direction agrees.`,aligned?'The 30s quote trend agrees.':'The 30s trend is not used as confirmation; only recent 5s and 12s movement agree.',`Kalshi YES midpoint ${Math.round(q12.mid*100)}¢ with ${(q12.spread*100).toFixed(1)}¢ spread.`,`Quote-only heuristic score · not a probability or Pyth settlement prediction.`];
   }
   const valid=Boolean(pythValid||quoteValid);
   const useQuoteOnly=!pythValid&&quoteValid;
   if(useQuoteOnly){up=quoteUp;evidence=quoteEvidence;}
   const direction=up>=50?'UP':'DOWN'; const strength=direction==='UP'?up:100-up;
-  return {mom,accel,hi,lo,range,gap,remaining,rsi,macdHist,support,resistance,up,down:100-up,confidence,direction,strength,evidence,valid,quote,quoteMove15:q15?.move??null,mode:useQuoteOnly?'kalshi':'pyth'};
+  return {mom,accel,hi,lo,range,gap,remaining,rsi,macdHist,support,resistance,up,down:100-up,confidence,direction,strength,evidence,valid,quote,quoteMove15:q12?.move??null,mode:useQuoteOnly?'kalshi':'pyth'};
 }
 function updateSignal(ind) {
   if(ind.mode!==state.signalMode){state.signalMode=ind.mode;state.stableSignal=null;state.signal=null;state.flipSince=0;}
@@ -194,7 +198,7 @@ function updateSignal(ind) {
   if(next===state.stableSignal){state.flipSince=0;return;}
   if(!next){state.stableSignal=null;state.signal=null;state.flipSince=0;return;}
   if(!state.flipSince) state.flipSince=now;
-  const needed=state.stableSignal?8_000:3_000;
+  const needed=state.stableSignal?5_000:1_500;
   if(now-state.flipSince>=needed){
     const old=state.stableSignal;state.stableSignal=next;state.signalSince=now;state.flipSince=0;
     if(old&&old!==next){state.reversal={from:old,to:next,at:now};$('reversal-title').textContent=`${old} → ${next} reversal confirmed`; $('reversal-copy').textContent=`Confirmed after multiple signal checks at ${etTime(now)} ET. Auto paper position may close and reverse.`;}
@@ -284,7 +288,7 @@ function updateUI() {
   const ind=getIndicators(); updateSignal(ind); runPaper(ind);
   $('up-score').textContent=ind.valid?`${ind.up}%`:'—'; $('down-score').textContent=ind.valid?`${ind.down}%`:'—'; $('up-bar').style.width=ind.valid?`${ind.up}%`:'0%'; $('down-bar').style.width=ind.valid?`${ind.down}%`:'0%';
   $('engine-state').textContent=!ind.valid?'WARMING UP':ind.mode==='kalshi'?'KALSHI QUOTE PAPER':state.stableSignal?`${state.stableSignal} ACTIVE`:'EVALUATING';$('engine-state').style.color=state.stableSignal==='UP'?'var(--green)':state.stableSignal==='DOWN'?'var(--red)':ind.mode==='kalshi'?'var(--amber)':'';
-  const call=$('signal-call'); if(!ind.valid){call.innerHTML='<span class="call-icon">…</span><div><b>Waiting for reliable data</b><small>Paper entries need fresh Pyth benchmark data or a stable, liquid Kalshi quote history.</small></div>';} else if(state.stableSignal){call.innerHTML=`<span class="call-icon" style="color:${state.stableSignal==='UP'?'var(--green)':'var(--red)'}">${state.stableSignal==='UP'?'↑':'↓'}</span><div><b>${state.stableSignal} ${ind.mode==='kalshi'?'quote-only ':''}signal · ${ind.strength}% directional score</b><small>${ind.mode==='kalshi'?'Based on Kalshi YES quote momentum only; no oil price or settlement benchmark is available.':'Two-sided Pyth heuristic with reversal confirmation.'} Paper simulation only.</small></div>`;}else{call.innerHTML=`<span class="call-icon">↔</span><div><b>No strong directional edge</b><small>${ind.mode==='kalshi'?'Kalshi quote movement is too weak or mixed; no entry is forced.':'Both sides remain under the confidence threshold; the engine keeps reassessing.'}</small></div>`;}
+  const call=$('signal-call'); if(!ind.valid){call.innerHTML='<span class="call-icon">…</span><div><b>Waiting for reliable data</b><small>Paper entries need fresh Pyth benchmark data or at least 12 seconds of consistent, liquid Kalshi quote movement.</small></div>';} else if(state.stableSignal){call.innerHTML=`<span class="call-icon" style="color:${state.stableSignal==='UP'?'var(--green)':'var(--red)'}">${state.stableSignal==='UP'?'↑':'↓'}</span><div><b>${state.stableSignal} ${ind.mode==='kalshi'?'quote-only ':''}signal · ${ind.strength}/100 trend score</b><small>${ind.mode==='kalshi'?'Kalshi odds movement only; this score is not a probability and does not measure WTI price or settlement direction.':'Pyth-based heuristic with reversal confirmation.'} Paper simulation only.</small></div>`;}else{call.innerHTML=`<span class="call-icon">↔</span><div><b>No strong directional edge</b><small>${ind.mode==='kalshi'?'Recent Kalshi quote movement is too weak, wide, or mixed; no entry is forced.':'Both sides remain under the confidence threshold; the engine keeps reassessing.'}</small></div>`;}
   const pairs=[[5,'m-5s'],[15,'m-15s'],[30,'m-30s'],[60,'m-1m'],[180,'m-3m'],[300,'m-5m']];pairs.forEach(([n,id])=>{$(id).textContent=ind.mode==='kalshi'?'—':fmtMom(ind.mom[n]);$(id).className=ind.mode==='kalshi'?'muted':ind.mom[n]>0?'positive':ind.mom[n]<0?'negative':'';});
   $('rsi14').textContent=ind.rsi===null?'—':ind.rsi.toFixed(1);$('rsi14').className=ind.rsi!==null&&ind.rsi<32?'positive':ind.rsi!==null&&ind.rsi>68?'negative':'';
   $('macd').textContent=ind.macdHist===null?'—':`${ind.macdHist>=0?'+':''}${ind.macdHist.toFixed(4)}%`;$('macd').className=ind.macdHist>0?'positive':ind.macdHist<0?'negative':'';
@@ -332,6 +336,6 @@ function init() {
   $('clear-history').addEventListener('click',()=>{state.trades=[];state.equity=[state.balance];saveLedger();updateLedgerUI();toast('Trade history cleared');});
   document.querySelectorAll('.tf').forEach(b=>b.addEventListener('click',()=>{document.querySelectorAll('.tf').forEach(x=>x.classList.remove('active'));b.classList.add('active');state.timeframe=Number(b.dataset.tf);updateUI();}));
   window.addEventListener('resize',()=>{drawPriceChart(state.samples.filter(s=>s.t>=Date.now()-state.timeframe*60_000));drawPnlChart();});
-  fetchServiceStatus().then(()=>fetchPyth());fetchMarket();setInterval(fetchPyth,2500);setInterval(fetchMarket,5000);setInterval(updateUI,1000);updateUI();
+  fetchServiceStatus().then(()=>fetchPyth());fetchMarket();setInterval(fetchPyth,2500);setInterval(fetchMarket,2500);setInterval(updateUI,1000);updateUI();
 }
 init();
